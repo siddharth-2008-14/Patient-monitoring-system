@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Patient Room Safety Monitor</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
+    .controls { display: flex; gap: 10px; }
+    button { border: none; padding: 12px 18px; font-size: 15px; border-radius: 8px; cursor: pointer; font-weight: bold; }
+    .btn-connect { background: #3b82f6; color: white; }
+    .btn-connect:hover { background: #2563eb; }
+    .btn-sim { background: #f59e0b; color: #0f172a; }
+    .btn-sim:hover { background: #d97706; }
+    .btn-voice { background: #334155; color: #f8fafc; }
+    .banner { padding: 20px; border-radius: 12px; text-align: center; font-size: 22px; font-weight: bold; margin-bottom: 24px; }
+    .safe { background: #065f46; color: #6ee7b7; border: 2px solid #10b981; }
+    .danger { background: #7f1d1d; color: #fca5a5; border: 2px solid #ef4444; animation: pulse 1s infinite; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.7; } 100% { opacity: 1; } }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-bottom: 24px; }
+    .card { background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }
+    .card h3 { margin: 0 0 8px 0; color: #94a3b8; font-size: 13px; text-transform: uppercase; }
+    .value { font-size: 38px; font-weight: bold; }
+    .limit { font-size: 13px; color: #64748b; margin-top: 6px; }
+    .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
+    .chart-card { background: #1e293b; padding: 16px; border-radius: 12px; border: 1px solid #334155; }
+    .chart-title { font-size: 14px; color: #94a3b8; margin-bottom: 8px; font-weight: bold; }
+    canvas { width: 100%; height: 180px; background: #0f172a; border-radius: 8px; display: block; }
+    .log-box { background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; max-height: 180px; overflow-y: auto; }
+    .log-item { padding: 8px 0; border-bottom: 1px solid #334155; font-family: monospace; color: #fca5a5; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>🏥 Room 101 — Patient Environment & Safety Monitor</h1>
+    <div class="controls">
+      <button id="voiceBtn" class="btn-voice">🔊 Voice Alerts: ON</button>
+      <button id="simBtn" class="btn-sim">⚠️ Simulate Gas Spike</button>
+      <button id="connectBtn" class="btn-connect">🔌 Connect Arduino USB</button>
+    </div>
+  </div>
+
+  <div id="statusBanner" class="banner safe">WAITING FOR SENSOR CONNECTION (OR CLICK SIMULATE)</div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Room Temperature (DHT11)</h3>
+      <div class="value"><span id="tempVal">--</span> °C</div>
+      <div class="limit">Safe Range: 20.0°C – 32.0°C</div>
+    </div>
+    <div class="card">
+      <h3>Room Humidity (DHT11)</h3>
+      <div class="value"><span id="humVal">--</span> %</div>
+      <div class="limit">Safe Range: 40.0% – 80.0%</div>
+    </div>
+    <div class="card">
+      <h3>Combustible Gas (MQ-4)</h3>
+      <div class="value"><span id="gasVal">--</span></div>
+      <div class="limit">Danger Threshold: &gt; 350</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="chart-card">
+      <div class="chart-title">📈 Live Temperature (Blue) & Humidity (Green)</div>
+      <canvas id="dhtCanvas" width="500" height="180"></canvas>
+    </div>
+    <div class="chart-card">
+      <div class="chart-title">🔥 Live MQ-4 Gas Sensor Level (Red)</div>
+      <canvas id="gasCanvas" width="500" height="180"></canvas>
+    </div>
+  </div>
+
+  <div class="log-box">
+    <strong>📋 Incident & Alert Audit Log</strong>
+    <div id="alertLog"></div>
+  </div>
+
+  <script>
+    const connectBtn = document.getElementById('connectBtn');
+    const simBtn = document.getElementById('simBtn');
+    const voiceBtn = document.getElementById('voiceBtn');
+    const banner = document.getElementById('statusBanner');
+    const alertLog = document.getElementById('alertLog');
+
+    let voiceEnabled = true;
+    let lastSpokenTime = 0;
+
+    // Built-in Offline Graph Arrays
+    const maxPts = 25;
+    const tempHistory = [];
+    const humHistory = [];
+    const gasHistory = [];
+
+    function drawLine(ctx, data, color, minVal, maxVal) {
+      if (data.length < 2) return;
+      const w = ctx.canvas.width;
+      const h = ctx.canvas.height;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      data.forEach((val, i) => {
+        const x = (i / (maxPts - 1)) * w;
+        const norm = Math.max(0, Math.min(1, (val - minVal) / (maxVal - minVal)));
+        const y = h - 15 - norm * (h - 30);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    function renderCharts() {
+      const dhtCtx = document.getElementById('dhtCanvas').getContext('2d');
+      dhtCtx.clearRect(0, 0, 500, 180);
+      drawLine(dhtCtx, tempHistory, '#38bdf8', 0, 50);
+      drawLine(dhtCtx, humHistory, '#34d399', 0, 100);
+
+      const gasCtx = document.getElementById('gasCanvas').getContext('2d');
+      gasCtx.clearRect(0, 0, 500, 180);
+      drawLine(gasCtx, gasHistory, '#f87171', 0, 1023);
+    }
+
+    // 1. Voice Toggle Button
+    voiceBtn.onclick = function() {
+      voiceEnabled = !voiceEnabled;
+      voiceBtn.textContent = voiceEnabled ? "🔊 Voice Alerts: ON" : "🔇 Voice Alerts: OFF";
+    };
+
+    function speakAlert(reason) {
+      if (!voiceEnabled || !('speechSynthesis' in window)) return;
+      const now = Date.now();
+      if (now - lastSpokenTime < 5000) return;
+      lastSpokenTime = now;
+      window.speechSynthesis.cancel();
+      const msg = new SpeechSynthesisUtterance("Warning. Room 101 alert. " + reason);
+      window.speechSynthesis.speak(msg);
+    }
+
+    // 2. Simulate Button
+    simBtn.onclick = function() {
+      updateUI({
+        temp: 26.5,
+        hum: 58.0,
+        gas: 490,
+        alert: true,
+        reason: "SIMULATED GAS LEAK DETECTED"
+      });
+    };
+
+    // 3. Connect USB Button
+    connectBtn.onclick = async function() {
+      if (!("serial" in navigator)) {
+        alert("Web Serial is not supported in this browser. Please use Chrome or Edge.");
+        return;
+      }
+      try {
+        const port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 9600 });
+        connectBtn.textContent = "✅ Arduino Connected";
+        connectBtn.style.background = "#10b981";
+        banner.textContent = "⏳ CONNECTED TO COM3 — WAITING FOR DATA...";
+
+        const decoder = new TextDecoderStream();
+        port.readable.pipeTo(decoder.writable);
+        const reader = decoder.readable.getReader();
+
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          let lines = buffer.split(/\r?\n/);
+          buffer = lines.pop();
+
+          for (let line of lines) {
+            const start = line.indexOf("{");
+            const end = line.lastIndexOf("}");
+            if (start !== -1 && end !== -1 && end > start) {
+              try {
+                updateUI(JSON.parse(line.substring(start, end + 1)));
+              } catch (e) {}
+            }
+          }
+        }
+      } catch (err) {
+        alert("USB Error: " + err.message);
+      }
+    };
+
+    function updateUI(data) {
+      const time = new Date().toLocaleTimeString();
+      document.getElementById('tempVal').textContent = Number(data.temp).toFixed(1);
+      document.getElementById('humVal').textContent = Number(data.hum).toFixed(1);
+      document.getElementById('gasVal').textContent = data.gas;
+
+      tempHistory.push(Number(data.temp));
+      humHistory.push(Number(data.hum));
+      gasHistory.push(Number(data.gas));
+      if (tempHistory.length > maxPts) {
+        tempHistory.shift();
+        humHistory.shift();
+        gasHistory.shift();
+      }
+      renderCharts();
+
+      if (data.alert) {
+        banner.className = "banner danger";
+        banner.textContent = "🚨 CRITICAL ALERT: " + data.reason + " (BUZZER ACTIVE)";
+        speakAlert(data.reason);
+
+        const entry = document.createElement('div');
+        entry.className = 'log-item';
+        entry.textContent = `[${time}] ${data.reason} — Temp: ${data.temp}°C | Hum: ${data.hum}% | Gas: ${data.gas}`;
+        alertLog.prepend(entry);
+      } else {
+        banner.className = "banner safe";
+        banner.textContent = "✅ ALL ROOM PARAMETERS & AIR QUALITY NORMAL";
+      }
+    }
+  </script>
+</body>
+</html>
